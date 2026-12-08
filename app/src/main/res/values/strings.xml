@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">MY AI</string>
+    <string name="app_tagline">Your Personal AI Assistant</string>
+    <string name="sign_in_google">Continue with Google</string>
+    <string name="new_chat">New Chat</string>
+    <string name="settings">Settings</string>
+    <string name="voice_mode">Voice Conversation</string>
+    <string name="ask_placeholder">Ask MY AI anything in any language…</string>
+    <string name="send_message">Send message</string>
+    <string name="stop_generation">Stop generating</string>
+    <string name="attach_file">Attach image or document</string>
+    <string name="voice_input">Voice input</string>
+    <string name="error_empty_response">MY AI returned an empty response. Please try again.</string>
+    <string name="error_timeout">Request timed out. Please check your connection and try again.</string>
+    <string name="accessibility_service_description">Optional MY AI automation helper that reads active screen content and performs user-requested UI actions (such as opening WhatsApp chats, entering messages, tapping buttons, scrolling, or Back/Home) only for your explicit commands.</string>
+    <string name="developer_credit">Devolped by ABDULLAH CHEEMA</string>
+    <string name="automation_dashboard">Automation Hub</string>
+    <string name="share_app">Share MY AI App</string>
+    <string name="download_channel_name">Offline AI Model Downloads</string>
+    <string name="scheduler_channel_name">Scheduled AI Tasks</string>
+    <string name="autonomous_task_channel_name">Autonomous Assistant Tasks</string>
+    <string name="about_my_ai">About MY AI</string>
+    <string name="creator_name">Abdullah Cheema</string>
+    <string name="creator_whatsapp">03054337813</string>
+    <string name="creator_bio_message">This is my first AI assistant. Hope you like it!</string>
+    <string name="about_offline_models">Offline AI Models</string>
+    <string name="open_about_screen">Open Full About &amp; Offline Models</string>
+</resources>

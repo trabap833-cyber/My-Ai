@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="local_models" />
+        <exclude domain="file" path="vosk_models" />
+        <exclude domain="file" path=".myai_local_aes.key" />
+        <exclude domain="sharedpref" path="myai_dev_appcheck_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="local_models" />
+        <exclude domain="file" path="vosk_models" />
+        <exclude domain="file" path=".myai_local_aes.key" />
+        <exclude domain="sharedpref" path="myai_dev_appcheck_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>

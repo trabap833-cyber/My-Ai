@@ -1,0 +1,6 @@
+{
+  "name": "MY AI",
+  "description": "Your Personal AI Assistant — Multilingual Gemini AI assistant with streaming chat, multimodal image and document analysis, voice input/TTS, and cloud-synced history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

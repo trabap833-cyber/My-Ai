@@ -1,0 +1,203 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile and cloud-synced MY AI preferences",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the user"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in profile and greetings"
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional user email address"
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "description": "Language code preference ('auto', 'en', 'ur', 'ar', 'hi', 'pa', 'es', 'fr', 'zh', etc.)"
+        },
+        "preferredModel": {
+          "type": "string",
+          "enum": ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-argon"],
+          "description": "Selected Gemini model identifier"
+        },
+        "darkMode": {
+          "type": "boolean",
+          "description": "Whether dark mode is enabled"
+        },
+        "autoSpeakResponses": {
+          "type": "boolean",
+          "description": "Whether AI responses are automatically read aloud"
+        },
+        "streamResponses": {
+          "type": "boolean",
+          "description": "Whether AI responses stream token-by-token"
+        },
+        "speechRate": {
+          "type": "number",
+          "description": "Text-to-speech playback rate between 0.5 and 2.0"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created (FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "preferredLanguage",
+        "preferredModel",
+        "darkMode",
+        "autoSpeakResponses",
+        "streamResponses",
+        "speechRate",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A user-owned AI chat conversation thread",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase UID"
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title"
+        },
+        "folder": {
+          "type": "string",
+          "description": "Folder or category label for organizing chats"
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the conversation is pinned to top"
+        },
+        "modelName": {
+          "type": "string",
+          "enum": ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-argon"],
+          "description": "Gemini model used in this conversation"
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "description": "Short preview snippet of the latest message"
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Number of messages in the conversation"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created (FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "folder",
+        "pinned",
+        "modelName",
+        "lastMessagePreview",
+        "messageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single message in a user's AI conversation",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase UID denormalized for rule evaluation"
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation document ID"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Sender role: user or model"
+        },
+        "content": {
+          "type": "string",
+          "description": "Message text content (supports markdown and multilingual/RTL scripts)"
+        },
+        "attachmentNames": {
+          "type": "array",
+          "description": "Up to 5 attached file/image names"
+        },
+        "attachmentTypes": {
+          "type": "array",
+          "description": "Up to 5 attached media type labels ('image', 'pdf', 'document')"
+        },
+        "languageCode": {
+          "type": "string",
+          "description": "Detected or selected BCP-47 language code"
+        },
+        "edited": {
+          "type": "boolean",
+          "description": "Whether this message was edited"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created (FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "userId",
+        "conversationId",
+        "role",
+        "content",
+        "attachmentNames",
+        "attachmentTypes",
+        "languageCode",
+        "edited",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile and synced MY AI preferences"
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User-owned chat conversations"
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a user's conversation"
+    }
+  }
+}
