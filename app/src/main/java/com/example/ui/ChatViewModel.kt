@@ -1069,18 +1069,6 @@ class ChatViewModel(
                                 ).getOrThrow()
                             }
                             _selectedConversationId.value = newConvId
-
-                            // Only call remote Gemini title generator when online and not in Offline Only mode
-                            if (prompt.isNotBlank() && !willStartOffline && onlineNow) {
-                                viewModelScope.launch {
-                                    val smartTitle = geminiAiService.generateConversationTitle(prompt)
-                                    chatRepository.updateConversationMeta(
-                                        userId = currentUserId,
-                                        conversationId = newConvId,
-                                        title = smartTitle
-                                    )
-                                }
-                            }
                             newConvId
                         } else {
                             chatRepository.addMessage(
@@ -1345,6 +1333,16 @@ class ChatViewModel(
                                 lastMessagePreview = finalResponse.replace("\n", " ").take(280),
                                 messageCount = (historyForAi.size + 2).toLong()
                             )
+                        }
+                        if (existingConvId.isNullOrBlank() && prompt.isNotBlank() && !usedOfflineEngine) {
+                            viewModelScope.launch {
+                                val smartTitle = geminiAiService.generateConversationTitle(prompt)
+                                chatRepository.updateConversationMeta(
+                                    userId = currentUserId,
+                                    conversationId = convIdNonNull,
+                                    title = smartTitle
+                                )
+                            }
                         }
                         onCompletedWithLanguage?.invoke(savedMsgId, finalResponse, detectedTurnLanguage)
                         onCompletedForSpeech?.invoke(savedMsgId, finalResponse)

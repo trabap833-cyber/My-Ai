@@ -169,9 +169,11 @@ object LocalResponseSanitizer {
 }
 
 object OfflineConversationPolicy {
+    const val DEFAULT_MAX_HISTORY_TURNS = 6
+
     fun selectInitialHistoryWindow(
         history: List<ChatMessage>,
-        maxTurns: Int = 6,
+        maxTurns: Int = DEFAULT_MAX_HISTORY_TURNS,
         maxCharsPerTurn: Int = 400
     ): List<ConversationTurnSeed> {
         return history

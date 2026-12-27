@@ -402,7 +402,7 @@ class MyAiUnitTest {
             ): Flow<String> = flow {
                 calledModels.add("stream:$modelId")
                 if (modelId == AiModelOption.GEMINI_3_8_FLASH.modelId) {
-                    delay(15_000L) // Stalls well beyond 4s first-token timeout
+                    delay(15_000L) // Stalls beyond 12s first-token timeout
                     emit("Too late")
                 } else {
                     delay(50L)
@@ -436,7 +436,7 @@ class MyAiUnitTest {
         assertTrue(calledModels.contains("stream:gemini-3.8-flash"))
         assertTrue(calledModels.contains("stream:gemini-3.5-flash-lite"))
         assertFalse(calledModels.contains("unary:gemini-3.8-flash"))
-        assertTrue("Expected switch around 4s, took ${elapsedVirtualMs}ms", elapsedVirtualMs in 4_000L..4_500L)
+        assertTrue("Expected switch around 12s, took ${elapsedVirtualMs}ms", elapsedVirtualMs in 12_000L..12_500L)
     }
 
     @Test

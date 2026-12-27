@@ -112,7 +112,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             }
 
             val appCheck = FirebaseAppCheck.getInstance()
-            appCheck.setTokenAutoRefreshEnabled(false)
+            appCheck.setTokenAutoRefreshEnabled(true)
             appCheck.installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )

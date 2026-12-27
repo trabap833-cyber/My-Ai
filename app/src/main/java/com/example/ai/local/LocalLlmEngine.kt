@@ -594,8 +594,8 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
                         ConversationTurnSeed("user", cleanPrompt.take(400)),
                         ConversationTurnSeed("model", finalAnswer.take(400))
                     )
-                if (activeHistorySnapshot.size > 12) {
-                    activeHistorySnapshot = activeHistorySnapshot.takeLast(12)
+                if (activeHistorySnapshot.size > OfflineConversationPolicy.DEFAULT_MAX_HISTORY_TURNS) {
+                    activeHistorySnapshot = activeHistorySnapshot.takeLast(OfflineConversationPolicy.DEFAULT_MAX_HISTORY_TURNS)
                 }
 
                 publishBenchmarkLocked(

@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -205,7 +206,7 @@ class HybridChatRepository(
         )
         localDb.conversationDao().upsert(entity)
         if (shouldSyncWithCloud(isLocalOnly)) {
-            syncOrQueueConversation(entity)
+            repoScope.launch { syncOrQueueConversation(entity) }
         }
         convId
     }
@@ -289,8 +290,10 @@ class HybridChatRepository(
         localDb.messageDao().upsert(msgEntity)
 
         if (shouldSyncWithCloud(effectiveLocalOnly)) {
-            syncOrQueueConversation(convEntity)
-            syncOrQueueMessage(msgEntity)
+            repoScope.launch {
+                syncOrQueueConversation(convEntity)
+                syncOrQueueMessage(msgEntity)
+            }
         }
         convId
     }
@@ -325,7 +328,7 @@ class HybridChatRepository(
 
         val updated = localDb.conversationDao().getById(userId, conversationId) ?: return@runCatching
         if (shouldSyncWithCloud(updated.isLocalOnly)) {
-            syncOrQueueConversation(updated)
+            repoScope.launch { syncOrQueueConversation(updated) }
         }
     }
 
@@ -386,7 +389,7 @@ class HybridChatRepository(
 
         val conv = localDb.conversationDao().getById(userId, conversationId)
         if (conv != null && shouldSyncWithCloud(conv.isLocalOnly)) {
-            syncOrQueueMessage(msgEntity)
+            repoScope.launch { syncOrQueueMessage(msgEntity) }
         }
         msgId
     }
@@ -414,7 +417,7 @@ class HybridChatRepository(
             val entity = localDb.messageDao().getForConversation(userId, conversationId)
                 .firstOrNull { it.id == messageId }
             if (entity != null) {
-                syncOrQueueMessage(entity)
+                repoScope.launch { syncOrQueueMessage(entity) }
             }
         }
     }
@@ -437,7 +440,7 @@ class HybridChatRepository(
                     messageIds.chunked(400).forEach { chunk ->
                         val batch = fs.batch()
                         chunk.forEach { id -> batch.delete(col.document(id)) }
-                        batch.commit().await()
+                        withTimeout(8_000L) { batch.commit().await() }
                     }
                 }.onFailure {
                     localDb.syncQueueDao().enqueue(
@@ -796,10 +799,12 @@ class HybridChatRepository(
             "createdAt" to Timestamp(Date(entity.createdAtMillis)),
             "updatedAt" to FieldValue.serverTimestamp()
         )
-        db.collection("users").document(entity.userId)
-            .collection("conversations").document(entity.id)
-            .set(payload, SetOptions.merge())
-            .await()
+        withTimeout(10_000L) {
+            db.collection("users").document(entity.userId)
+                .collection("conversations").document(entity.id)
+                .set(payload, SetOptions.merge())
+                .await()
+        }
     }
 
     private suspend fun pushMessageToFirestore(entity: MessageEntity) {
@@ -831,11 +836,13 @@ class HybridChatRepository(
             "createdAt" to Timestamp(Date(entity.createdAtMillis)),
             "updatedAt" to FieldValue.serverTimestamp()
         )
-        db.collection("users").document(entity.userId)
-            .collection("conversations").document(entity.conversationId)
-            .collection("messages").document(entity.id)
-            .set(payload, SetOptions.merge())
-            .await()
+        withTimeout(10_000L) {
+            db.collection("users").document(entity.userId)
+                .collection("conversations").document(entity.conversationId)
+                .collection("messages").document(entity.id)
+                .set(payload, SetOptions.merge())
+                .await()
+        }
     }
 
     private fun ensureRemoteConversationMirrorStarted(userId: String) {

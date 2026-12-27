@@ -22,6 +22,7 @@ import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import com.google.firebase.ai.type.TextPart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
@@ -35,15 +36,21 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "GeminiAiService"
-private const val PRIMARY_FIRST_TOKEN_TIMEOUT_MS = 4_000L
-private const val PRIMARY_MULTIMODAL_FIRST_TOKEN_TIMEOUT_MS = 12_000L
-private const val PRIMARY_UNARY_TIMEOUT_MS = 12_000L
-private const val FINAL_ATTEMPT_TIMEOUT_MS = 60_000L
-private val DEFAULT_TRANSIENT_BACKOFF_MS = longArrayOf(800L)
+private const val PRIMARY_FIRST_TOKEN_TIMEOUT_MS = 12_000L
+private const val PRIMARY_MULTIMODAL_FIRST_TOKEN_TIMEOUT_MS = 20_000L
+private const val FALLBACK_FIRST_TOKEN_TIMEOUT_MS = 25_000L
+private const val STREAM_COMPLETION_TIMEOUT_MS = 45_000L
+private const val PRIMARY_UNARY_TIMEOUT_MS = 15_000L
+private const val FINAL_UNARY_TIMEOUT_MS = 25_000L
+private const val MAX_MODEL_CACHE_SIZE = 12
+private val DEFAULT_TRANSIENT_BACKOFF_MS = longArrayOf(600L)
 
 internal fun safeLogI(tag: String, msg: String) {
     runCatching { Log.i(tag, msg) }
@@ -87,7 +94,12 @@ interface AiBackendClient {
 }
 
 class FirebaseAiBackendClient : AiBackendClient {
-    private val modelCache = ConcurrentHashMap<String, GenerativeModel>()
+    private val cacheLock = Any()
+    private val modelCache = object : LinkedHashMap<String, GenerativeModel>(MAX_MODEL_CACHE_SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, GenerativeModel>?): Boolean {
+            return size > MAX_MODEL_CACHE_SIZE
+        }
+    }
 
     private fun thinkingLevelForModel(modelId: String): ThinkingLevel = when (modelId) {
         AiModelOption.GEMINI_3_5_FLASH_LITE.modelId -> ThinkingLevel.MINIMAL
@@ -95,21 +107,37 @@ class FirebaseAiBackendClient : AiBackendClient {
         else -> ThinkingLevel.LOW
     }
 
+    internal fun cacheKeyFor(
+        modelId: String,
+        systemInstruction: Content?,
+        enableGoogleSearch: Boolean
+    ): String {
+        val sysText = systemInstruction?.parts
+            ?.joinToString("\n") { part ->
+                when (part) {
+                    is TextPart -> part.text
+                    else -> part.toString()
+                }
+            }
+            ?: "none"
+        return "$modelId::${sysText.length}::${sysText.hashCode()}::search=$enableGoogleSearch"
+    }
+
     private fun getModel(
         modelId: String,
         systemInstruction: Content?,
         enableGoogleSearch: Boolean = false
     ): GenerativeModel {
-        val sysKey = systemInstruction?.parts?.joinToString("|") { it.toString() } ?: "none"
-        val cacheKey = "$modelId::${sysKey.hashCode()}::search=$enableGoogleSearch"
-        return modelCache.getOrPut(cacheKey) {
+        val cacheKey = cacheKeyFor(modelId, systemInstruction, enableGoogleSearch)
+        synchronized(cacheLock) {
+            modelCache[cacheKey]?.let { return it }
             val tools = if (enableGoogleSearch) listOf(Tool.googleSearch()) else null
             val genConfig = generationConfig {
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = thinkingLevelForModel(modelId)
                 }
             }
-            if (systemInstruction != null && tools != null) {
+            val created = if (systemInstruction != null && tools != null) {
                 Firebase.ai.generativeModel(
                     modelName = modelId,
                     generationConfig = genConfig,
@@ -134,6 +162,8 @@ class FirebaseAiBackendClient : AiBackendClient {
                     generationConfig = genConfig
                 )
             }
+            modelCache[cacheKey] = created
+            return created
         }
     }
 
@@ -272,22 +302,15 @@ open class GeminiAiService(
 
     internal fun buildCandidateModels(requestedModelId: String, requiresVision: Boolean = false): List<String> {
         val primaryOption = AiModelOption.fromId(requestedModelId)
-        val orderedOptions = if (requiresVision) {
-            listOf(
-                primaryOption,
-                AiModelOption.GEMINI_4_HYDROGEN,
-                AiModelOption.GEMINI_3_5_FLASH_LITE,
-                AiModelOption.GEMINI_3_8_FLASH
-            ).filter { it.supportsVision }
+        val fallbackOption = if (primaryOption == AiModelOption.GEMINI_3_5_FLASH_LITE) {
+            AiModelOption.GEMINI_4_HYDROGEN
         } else {
-            listOf(
-                primaryOption,
-                AiModelOption.GEMINI_3_5_FLASH_LITE,
-                AiModelOption.GEMINI_4_HYDROGEN,
-                AiModelOption.GEMINI_3_8_FLASH
-            )
+            AiModelOption.GEMINI_3_5_FLASH_LITE
         }
-        return orderedOptions.map { it.modelId }.distinct()
+        return listOf(primaryOption, fallbackOption)
+            .filter { !requiresVision || it.supportsVision }
+            .map { it.modelId }
+            .distinct()
     }
 
     internal fun normalizeHistory(historyMessages: List<ChatMessage>): List<Content> {
@@ -426,7 +449,9 @@ open class GeminiAiService(
         candidateLoop@ for ((index, candidateModelId) in candidates.withIndex()) {
             val hasNext = index < candidates.lastIndex
             val switchedFromPrimary = candidateModelId != requestedNormalizedId
-            val maxAttemptsForModel = if (hasNext) 2 else 2
+            // Retry once with short backoff only on the primary model for explicit transient 429/503 errors;
+            // never burn extra retries on the fallback model.
+            val maxAttemptsForModel = if (hasNext) 2 else 1
 
             for (attemptIdx in 0 until maxAttemptsForModel) {
                 var emittedAnyChunk = false
@@ -436,9 +461,8 @@ open class GeminiAiService(
 
                 if (streamEnabled) {
                     val firstTokenTimeoutMs = when {
-                        !hasNext -> FINAL_ATTEMPT_TIMEOUT_MS
-                        attachments.isNotEmpty() || candidateModelId == AiModelOption.GEMINI_4_HYDROGEN.modelId ->
-                            PRIMARY_MULTIMODAL_FIRST_TOKEN_TIMEOUT_MS
+                        !hasNext -> FALLBACK_FIRST_TOKEN_TIMEOUT_MS
+                        attachments.isNotEmpty() -> PRIMARY_MULTIMODAL_FIRST_TOKEN_TIMEOUT_MS
                         else -> PRIMARY_FIRST_TOKEN_TIMEOUT_MS
                     }
 
@@ -493,7 +517,7 @@ open class GeminiAiService(
                                     emittedAnyChunk = true
                                     emit(firstChunk)
 
-                                    withTimeout(FINAL_ATTEMPT_TIMEOUT_MS) {
+                                    withTimeout(STREAM_COMPLETION_TIMEOUT_MS) {
                                         for (nextChunk in chunkChannel) {
                                             emit(nextChunk)
                                         }
@@ -537,7 +561,7 @@ open class GeminiAiService(
 
                 // If stream threw an explicit transient/other error (not empty stream), retry once with backoff on same model before switching
                 if (streamEnabled && !streamCompletedWithZeroChunks && lastError != null) {
-                    if (!nonRetryableFailure && isTransientRetryableError(lastError!!) && attemptIdx + 1 < maxAttemptsForModel) {
+                    if (!nonRetryableFailure && isTransientRetryableError(lastError) && attemptIdx + 1 < maxAttemptsForModel) {
                         val backoff = DEFAULT_TRANSIENT_BACKOFF_MS[attemptIdx.coerceAtMost(DEFAULT_TRANSIENT_BACKOFF_MS.lastIndex)]
                         safeLogW(TAG, "Transient failure on $candidateModelId; retrying after ${backoff}ms before switching models.")
                         delay(backoff)
@@ -549,8 +573,14 @@ open class GeminiAiService(
                     }
                 }
 
-                // Unary generation: used when streaming is disabled, streaming completed with 0 chunks, or final retry
-                val unaryTimeoutMs = if (hasNext) PRIMARY_UNARY_TIMEOUT_MS else FINAL_ATTEMPT_TIMEOUT_MS
+                // Unary generation: used only when streaming is disabled or stream completed cleanly with 0 chunks.
+                // Never stall on a second unary wait after a stream timeout or error.
+                val shouldRunUnary = !streamEnabled || streamCompletedWithZeroChunks
+                if (!shouldRunUnary) {
+                    if (hasNext) continue@candidateLoop
+                    break
+                }
+                val unaryTimeoutMs = if (hasNext) PRIMARY_UNARY_TIMEOUT_MS else FINAL_UNARY_TIMEOUT_MS
                 try {
                     val unaryText = withTimeout(unaryTimeoutMs) {
                         backend.generateContent(
@@ -628,16 +658,15 @@ open class GeminiAiService(
 
     open suspend fun testConnection(): Result<String> {
         val candidates = listOf(
-            AiModelOption.GEMINI_4_HYDROGEN.modelId,
             AiModelOption.GEMINI_3_5_FLASH_LITE.modelId,
-            AiModelOption.GEMINI_3_8_FLASH.modelId
+            AiModelOption.GEMINI_4_HYDROGEN.modelId
         )
         var lastError: Throwable? = null
 
         for (candidate in candidates) {
             try {
                 val start = System.currentTimeMillis()
-                val text = withTimeout(15_000L) {
+                val text = withTimeout(12_000L) {
                     backend.generateContent(
                         modelId = candidate,
                         systemInstruction = null,
@@ -652,12 +681,16 @@ open class GeminiAiService(
                     lastError = IllegalStateException("Model $candidate returned an empty response.")
                 }
             } catch (e: TimeoutCancellationException) {
-                lastError = IllegalStateException("Connection timed out after 15s on $candidate.", e)
+                lastError = IllegalStateException("Connection timed out after 12s on $candidate.", e)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 safeLogE(TAG, "AI connection test failed on $candidate", e)
                 lastError = e
+                // Fail fast on App Check, auth, invalid request, or safety rejections instead of waiting on fallback
+                if (isSafetyRejection(e) || isNonRetryableClientError(e)) {
+                    return Result.failure(e)
+                }
             }
         }
         return Result.failure(lastError ?: IllegalStateException("AI connection test failed."))
@@ -773,33 +806,49 @@ open class GeminiAiService(
             val chain = generateSequence(error) { it.cause }.toList()
             val msg = chain.mapNotNull { it.message?.lowercase() ?: it.localizedMessage?.lowercase() }
                 .joinToString(" ")
-            return msg.contains("app check") ||
+            if (msg.contains("app check") ||
                 msg.contains("appcheck") ||
                 msg.contains("token is invalid") ||
                 msg.contains("attestation") ||
                 msg.contains("firebaseappcheck") ||
-                msg.contains("unauthenticated app") ||
-                msg.contains("403")
+                msg.contains("unauthenticated app")
+            ) {
+                return true
+            }
+            val unrelatedPermissionIssue = msg.contains("has not been used in project") ||
+                msg.contains("api is disabled") ||
+                msg.contains("billing") ||
+                msg.contains("quota")
+            return msg.contains("403") && !unrelatedPermissionIssue
         }
 
         fun isConnectivityError(error: Throwable): Boolean {
             val chain = generateSequence(error) { it.cause }.toList()
+            if (chain.any { it is ServerException || it is QuotaExceededException }) {
+                return false
+            }
             if (chain.any {
                     it is UnknownHostException ||
-                        it is IOException ||
-                        it is TimeoutCancellationException
+                        it is ConnectException ||
+                        it is NoRouteToHostException ||
+                        it is SocketException ||
+                        it is SocketTimeoutException
                 }
             ) {
                 return true
             }
-            val msg = chain.mapNotNull { it.message?.lowercase() }.joinToString(" ")
+            val msg = chain.mapNotNull { it.message?.lowercase() ?: it.localizedMessage?.lowercase() }
+                .joinToString(" ")
+            if (msg.contains("503") || msg.contains("429") || msg.contains("403") || msg.contains("401") || msg.contains("400")) {
+                return false
+            }
             return msg.contains("unable to resolve host") ||
                 msg.contains("failed to connect") ||
-                msg.contains("network") ||
-                msg.contains("timeout") ||
-                msg.contains("timed out") ||
-                msg.contains("offline") ||
-                msg.contains("unavailable")
+                msg.contains("no address associated with hostname") ||
+                msg.contains("network is unreachable") ||
+                msg.contains("software caused connection abort") ||
+                msg.contains("connection reset") ||
+                msg.contains("offline")
         }
     }
 }
