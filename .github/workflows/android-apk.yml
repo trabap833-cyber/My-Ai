@@ -1,4 +1,3 @@
-
 name: Build MY AI APK
 
 on:
@@ -12,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    name: Build Android APK
+    name: Build Android Debug APK
     runs-on: ubuntu-latest
 
     steps:
@@ -24,17 +23,72 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: "gradle"
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android SDK
+      - name: Install Android SDK packages
         run: sdkmanager "platforms;android-36.1" "build-tools;36.0.0"
+
+      - name: Restore stable debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+            else
+              echo "::error::Missing debug.keystore and debug.keystore.base64 in repository root."
+              exit 1
+            fi
+          fi
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:"
+
+      - name: Verify Firebase google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ ! -f app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          fi
+          if [ ! -f app/google-services.json ]; then
+            echo "::error::app/google-services.json is missing. Commit app/google-services.json or add it as the GOOGLE_SERVICES_JSON repository secret."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, sys
+          path = "app/google-services.json"
+          raw = open(path, "r", encoding="utf-8").read()
+          if "<<<<<<<" in raw or ">>>>>>>" in raw:
+              print("::error::app/google-services.json contains unresolved git conflict markers.")
+              sys.exit(1)
+          try:
+              data = json.loads(raw)
+          except Exception as exc:
+              print(f"::error::app/google-services.json is invalid JSON: {exc}")
+              sys.exit(1)
+          pkg = "com.aistudio.myai.kxrvqp"
+          matching = [
+              c for c in data.get("client", [])
+              if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == pkg
+          ]
+          if not matching:
+              print(f"::error::app/google-services.json has no client entry for package_name '{pkg}'.")
+              sys.exit(1)
+          has_web_oauth = any(
+              o.get("client_type") == 3 and o.get("client_id", "").endswith(".apps.googleusercontent.com")
+              for c in matching
+              for o in c.get("oauth_client", [])
+          )
+          if not has_web_oauth:
+              print(f"::error::app/google-services.json for '{pkg}' is missing an OAuth Web Client (client_type 3), so default_web_client_id will not be generated.")
+              sys.exit(1)
+          print(f"Verified app/google-services.json for {pkg} (Web OAuth client present).")
+          PY
 
       - name: Build Debug APK
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon :app:assembleDebug
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -42,4 +96,4 @@ jobs:
           name: MY-AI-debug-APK
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-
+          retention-days: 7

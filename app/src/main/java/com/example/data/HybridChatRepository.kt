@@ -206,7 +206,11 @@ class HybridChatRepository(
         )
         localDb.conversationDao().upsert(entity)
         if (shouldSyncWithCloud(isLocalOnly)) {
-            repoScope.launch { syncOrQueueConversation(entity) }
+            if (isOnlineProvider()) {
+                repoScope.launch { syncOrQueueConversation(entity) }
+            } else {
+                syncOrQueueConversation(entity)
+            }
         }
         convId
     }
@@ -290,7 +294,12 @@ class HybridChatRepository(
         localDb.messageDao().upsert(msgEntity)
 
         if (shouldSyncWithCloud(effectiveLocalOnly)) {
-            repoScope.launch {
+            if (isOnlineProvider()) {
+                repoScope.launch {
+                    syncOrQueueConversation(convEntity)
+                    syncOrQueueMessage(msgEntity)
+                }
+            } else {
                 syncOrQueueConversation(convEntity)
                 syncOrQueueMessage(msgEntity)
             }
@@ -328,7 +337,11 @@ class HybridChatRepository(
 
         val updated = localDb.conversationDao().getById(userId, conversationId) ?: return@runCatching
         if (shouldSyncWithCloud(updated.isLocalOnly)) {
-            repoScope.launch { syncOrQueueConversation(updated) }
+            if (isOnlineProvider()) {
+                repoScope.launch { syncOrQueueConversation(updated) }
+            } else {
+                syncOrQueueConversation(updated)
+            }
         }
     }
 
@@ -389,7 +402,11 @@ class HybridChatRepository(
 
         val conv = localDb.conversationDao().getById(userId, conversationId)
         if (conv != null && shouldSyncWithCloud(conv.isLocalOnly)) {
-            repoScope.launch { syncOrQueueMessage(msgEntity) }
+            if (isOnlineProvider()) {
+                repoScope.launch { syncOrQueueMessage(msgEntity) }
+            } else {
+                syncOrQueueMessage(msgEntity)
+            }
         }
         msgId
     }
@@ -417,7 +434,11 @@ class HybridChatRepository(
             val entity = localDb.messageDao().getForConversation(userId, conversationId)
                 .firstOrNull { it.id == messageId }
             if (entity != null) {
-                repoScope.launch { syncOrQueueMessage(entity) }
+                if (isOnlineProvider()) {
+                    repoScope.launch { syncOrQueueMessage(entity) }
+                } else {
+                    syncOrQueueMessage(entity)
+                }
             }
         }
     }
