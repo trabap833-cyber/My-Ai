@@ -216,3 +216,75 @@ object OfflineConversationPolicy {
         return incomingHistoryWindow == activeHistorySnapshot
     }
 }
+
+data class ExtractedMessageDiagnostics(
+    val text: String,
+    val thoughtChannelChars: Int = 0,
+    val usedFallbackChannel: Boolean = false
+)
+
+object OfflineThinkingPolicy {
+    private val thoughtChannelKeys = setOf("thought", "thinking", "reasoning", "scratchpad")
+    private val finalChannelKeys = setOf("final", "response", "answer", "output", "text")
+
+    /**
+     * Disables thinking mode by default on chat/verification turns for any model that reports
+     * `supportsThinking() == true` OR belongs to the Qwen3 family (even if metadata inspection
+     * fails or omits the capability flag on quantized builds).
+     */
+    fun shouldDisableThinkingByDefault(
+        modelId: String,
+        fileName: String,
+        modelReportedThinking: Boolean
+    ): Boolean {
+        if (modelReportedThinking) return true
+        val normalizedId = modelId.lowercase(Locale.ROOT)
+        val normalizedFile = fileName.lowercase(Locale.ROOT)
+        return normalizedId.contains("qwen3") ||
+            normalizedId.contains("qwen-3") ||
+            normalizedFile.contains("qwen3") ||
+            normalizedFile.contains("qwen-3")
+    }
+
+    /**
+     * Extracts visible text from LiteRT-LM `Content.Text` parts while tracking dedicated
+     * thought-channel tokens and salvaging explicit final/answer channels if `contents` is empty.
+     */
+    fun extractMessageDiagnostics(
+        textParts: List<String>,
+        channels: Map<String, String>
+    ): ExtractedMessageDiagnostics {
+        var thoughtChars = 0
+        var fallbackText = ""
+        for ((key, value) in channels) {
+            if (value.isEmpty()) continue
+            val lower = key.lowercase(Locale.ROOT)
+            if (lower in thoughtChannelKeys || lower.contains("thought") || lower.contains("think")) {
+                thoughtChars += value.length
+            } else if (fallbackText.isEmpty() && lower in finalChannelKeys) {
+                fallbackText = value
+            }
+        }
+        val directText = textParts.joinToString("")
+        return if (directText.isNotEmpty()) {
+            ExtractedMessageDiagnostics(
+                text = directText,
+                thoughtChannelChars = thoughtChars,
+                usedFallbackChannel = false
+            )
+        } else if (fallbackText.isNotEmpty()) {
+            ExtractedMessageDiagnostics(
+                text = fallbackText,
+                thoughtChannelChars = thoughtChars,
+                usedFallbackChannel = true
+            )
+        } else {
+            ExtractedMessageDiagnostics(
+                text = "",
+                thoughtChannelChars = thoughtChars,
+                usedFallbackChannel = false
+            )
+        }
+    }
+}
+

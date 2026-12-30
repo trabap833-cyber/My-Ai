@@ -1091,16 +1091,30 @@ class ModelDownloadManager(
 
         return@withContext testResult.fold(
             onSuccess = { summary ->
-                recordVerificationStatus(
-                    modelId = modelId,
-                    status = ModelVerificationStatus.VERIFIED_READY,
-                    fileSize = file.length(),
-                    sha256 = actualSha,
-                    backendTested = "LiteRT-LM",
-                    errorMessage = summary
-                )
-                refreshInstalledInventory()
-                Result.success(summary)
+                val cleanSummary = summary.trim()
+                if (cleanSummary.isEmpty()) {
+                    val emptyMsg = "Model initialized but returned empty inference output — not marked verified."
+                    recordVerificationStatus(
+                        modelId = modelId,
+                        status = ModelVerificationStatus.FAILED,
+                        fileSize = file.length(),
+                        sha256 = actualSha,
+                        errorMessage = emptyMsg
+                    )
+                    refreshInstalledInventory()
+                    Result.failure(IllegalStateException(emptyMsg))
+                } else {
+                    recordVerificationStatus(
+                        modelId = modelId,
+                        status = ModelVerificationStatus.VERIFIED_READY,
+                        fileSize = file.length(),
+                        sha256 = actualSha,
+                        backendTested = "LiteRT-LM",
+                        errorMessage = cleanSummary
+                    )
+                    refreshInstalledInventory()
+                    Result.success(cleanSummary)
+                }
             },
             onFailure = { err ->
                 val msg = err.localizedMessage ?: "Model failed runtime inference test."

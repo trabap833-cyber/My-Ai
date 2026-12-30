@@ -132,6 +132,7 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
     private var engine: Engine? = null
     private var conversation: Conversation? = null
     private var activeModelPath: String? = null
+    private var activeModelSpec: LocalLlmModelSpec? = null
     private var activeSystemInstruction: String = ""
     private var activeConversationKey: String = ""
     private var activeHistorySnapshot: List<ConversationTurnSeed> = emptyList()
@@ -174,79 +175,122 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
             )
             resetActiveConversationLocked()
 
-            var testConv: Conversation? = null
             val startEpochMs = System.currentTimeMillis()
             val startNs = System.nanoTime()
-            var firstTokenMs = 0L
-            val filter = StreamingThinkTagFilter()
+            val disableThinking = OfflineThinkingPolicy.shouldDisableThinkingByDefault(
+                modelId = spec.id,
+                fileName = spec.fileName,
+                modelReportedThinking = activeMetadata.supportsThinking
+            )
+            val testAttempts = listOf(
+                Triple("Hi", "Reply directly in one short sentence.", 0.2),
+                Triple("Hello", null, 0.4)
+            )
+            var lastFailureDetail = "Model initialized but returned empty inference output."
+            var totalThoughtChannelChars = 0
+            var totalInlineThinkChars = 0
             try {
-                val thinkingCfg = if (activeMetadata.supportsThinking) ThinkingConfig(false, 0) else null
-                testConv = loadedEngine.createConversation(
-                    ConversationConfig(
-                        systemInstruction = Contents.of("Reply directly and briefly."),
-                        samplerConfig = SamplerConfig(topK = 8, topP = 0.9, temperature = 0.2),
-                        maxOutputToken = 32,
-                        thinkingConfig = thinkingCfg
-                    )
-                )
-                val outputBuilder = StringBuilder()
-                testConv.sendMessageAsync(
-                    text = "Reply with one word: OK.",
-                    maxOutputToken = 32,
-                    thinkingConfig = thinkingCfg
-                ).collect { chunk ->
-                    val piece = filter.pushChunk(extractTextFromMessage(chunk))
-                    if (piece.isNotEmpty()) {
-                        if (firstTokenMs == 0L) {
-                            firstTokenMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                for ((attemptIdx, attemptSpec) in testAttempts.withIndex()) {
+                    val (probePrompt, sysPrompt, temp) = attemptSpec
+                    var testConv: Conversation? = null
+                    var firstTokenMs = 0L
+                    val filter = StreamingThinkTagFilter()
+                    var attemptThoughtChannelChars = 0
+                    var rawTextChars = 0
+                    try {
+                        testConv = createConversationSafe(
+                            loadedEngine = loadedEngine,
+                            systemInstruction = sysPrompt,
+                            initialMessages = emptyList(),
+                            topK = 8,
+                            topP = 0.9,
+                            temperature = temp,
+                            maxOutputTokens = 128,
+                            disableThinking = disableThinking,
+                            enableSpeculativeDecoding = false
+                        )
+                        val outputBuilder = StringBuilder()
+                        val flow = sendMessageSafe(
+                            conv = testConv,
+                            text = probePrompt,
+                            maxOutputTokens = 128,
+                            disableThinking = disableThinking
+                        )
+                        flow.collect { chunk ->
+                            val diag = extractMessageDiagnostics(chunk)
+                            attemptThoughtChannelChars += diag.thoughtChannelChars
+                            rawTextChars += diag.text.length
+                            val piece = filter.pushChunk(diag.text)
+                            if (piece.isNotEmpty()) {
+                                if (firstTokenMs == 0L) {
+                                    firstTokenMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                                }
+                                outputBuilder.append(piece)
+                            }
                         }
-                        outputBuilder.append(piece)
+                        outputBuilder.append(filter.flushRemainder())
+                        totalThoughtChannelChars += attemptThoughtChannelChars
+                        totalInlineThinkChars += filter.skippedThoughtChars
+
+                        val reply = outputBuilder.toString().trim()
+                        if (reply.isNotEmpty()) {
+                            val totalMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                            publishBenchmarkLocked(
+                                conv = testConv,
+                                spec = spec,
+                                conversationKey = "model-test",
+                                reused = false,
+                                maxOutputTokens = 128,
+                                startEpochMs = startEpochMs,
+                                firstTokenMs = firstTokenMs,
+                                totalResponseMs = totalMs,
+                                thoughtCharsSkipped = totalInlineThinkChars + totalThoughtChannelChars,
+                                promptPreview = probePrompt,
+                                error = null
+                            )
+                            val backendUsed = _state.value.backendLabel
+                            _state.value = _state.value.copy(
+                                lifecycle = LocalEngineLifecycle.READY,
+                                statusMessage = "Verified ($backendUsed) • ${spec.name}",
+                                errorMessage = null
+                            )
+                            return@withContext Result.success(
+                                "Verified ($backendUsed) in ${totalMs}ms on \"$probePrompt\": \"${reply.take(80)}\""
+                            )
+                        }
+                        lastFailureDetail = "Model initialized (${_state.value.backendLabel}, init=${activeModelInitTimeMs}ms) " +
+                            "but returned empty output for \"$probePrompt\" " +
+                            "(rawChars=$rawTextChars, inlineThinkChars=${filter.skippedThoughtChars}, thoughtChannelChars=$attemptThoughtChannelChars, disableThinking=$disableThinking)."
+                        safeLogW(TAG, "testModel attempt ${attemptIdx + 1} empty for ${spec.name}: $lastFailureDetail")
+                    } finally {
+                        runCatching { testConv?.close() }
                     }
                 }
-                outputBuilder.append(filter.flushRemainder())
-                val reply = outputBuilder.toString().trim()
-                if (reply.isEmpty()) {
-                    throw IllegalStateException("Model initialized but returned empty inference output.")
-                }
-                val totalMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                publishBenchmarkLocked(
-                    conv = testConv,
-                    spec = spec,
-                    conversationKey = "model-test",
-                    reused = false,
-                    maxOutputTokens = 32,
-                    startEpochMs = startEpochMs,
-                    firstTokenMs = firstTokenMs,
-                    totalResponseMs = totalMs,
-                    thoughtCharsSkipped = filter.skippedThoughtChars,
-                    promptPreview = "Reply with one word: OK.",
-                    error = null
-                )
-                val backendUsed = _state.value.backendLabel
-                _state.value = _state.value.copy(
-                    lifecycle = LocalEngineLifecycle.READY,
-                    statusMessage = "Verified ($backendUsed) • ${spec.name}",
-                    errorMessage = null
-                )
-                Result.success("Verified ($backendUsed) in ${totalMs}ms: \"${reply.take(60)}\"")
+                throw IllegalStateException(lastFailureDetail)
+            } catch (oom: OutOfMemoryError) {
+                safeLogE(TAG, "OutOfMemoryError during testModel for ${spec.name}", oom)
+                releaseInternalLocked()
+                val errMsg = "Not enough memory (OOM) to run inference on ${spec.name}. Close background apps or switch to Qwen3 0.6B (Compact INT4)."
+                recordLoadFailureLocked(spec, "Out of memory during test", errMsg)
+                Result.failure(IllegalStateException(errMsg, oom))
             } catch (e: Throwable) {
                 safeLogE(TAG, "LiteRT-LM testModel inference failed for ${spec.name}", e)
                 val errMsg = e.localizedMessage?.takeIf { it.isNotBlank() }
                     ?: "LiteRT-LM runtime inference test failed."
                 _debugInfo.value = _debugInfo.value.copy(
                     lastError = errMsg,
+                    thoughtTokensSkipped = totalInlineThinkChars + totalThoughtChannelChars,
                     totalResponseTimeMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
                 )
                 _state.value = LocalEngineState(
                     lifecycle = LocalEngineLifecycle.ERROR,
                     loadedModelId = spec.id,
                     loadedModelName = spec.name,
+                    backendLabel = _state.value.backendLabel,
                     statusMessage = "Model verification failed",
                     errorMessage = errMsg
                 )
                 Result.failure(IllegalStateException(errMsg, e))
-            } finally {
-                runCatching { testConv?.close() }
             }
         }
     }
@@ -267,11 +311,11 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
             recordLoadFailureLocked(spec, "Model file corrupted", msg)
             return Result.failure(IllegalStateException(msg))
         }
-        val hw = runCatching { DeviceHardwareEvaluator.evaluate(appContext) }.getOrNull()
+        var hw = runCatching { DeviceHardwareEvaluator.evaluate(appContext) }.getOrNull()
         val compat = DeviceHardwareEvaluator.evaluateModelCompatibility(spec, hw, file.length())
         if (!compat.isCompatible) {
             val msg = compat.blockingReason ?: "Model incompatible with this device hardware."
-            recordLoadFailureLocked(spec, "Hardware incompatible", msg)
+            recordLoadFailureLocked(spec, "Hardware incompatible", msg, hw, compat.ramWarning)
             return Result.failure(IllegalStateException(msg))
         }
 
@@ -284,7 +328,18 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
             return Result.success(Unit)
         }
 
-        releaseInternalLocked()
+        // Release any previously loaded model BEFORE measuring available RAM for the new model
+        if (engine != null) {
+            releaseInternalLocked()
+            hw = runCatching { DeviceHardwareEvaluator.evaluate(appContext) }.getOrNull()
+        }
+        val memGuard = DeviceHardwareEvaluator.evaluateLoadMemoryGuard(spec, hw, file.length())
+        if (!memGuard.isCompatible) {
+            val msg = memGuard.blockingReason ?: "Insufficient free RAM to load ${spec.name} safely."
+            recordLoadFailureLocked(spec, "Insufficient free RAM", msg, hw, memGuard.ramWarning)
+            return Result.failure(IllegalStateException(msg))
+        }
+
         _state.value = LocalEngineState(
             lifecycle = LocalEngineLifecycle.LOADING,
             loadedModelId = spec.id,
@@ -294,6 +349,11 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
         )
 
         val meta = inspectModelMetadata(modelPath)
+        val effectiveThinkingSupport = OfflineThinkingPolicy.shouldDisableThinkingByDefault(
+            modelId = spec.id,
+            fileName = spec.fileName,
+            modelReportedThinking = meta.supportsThinking
+        )
         val cpuThreads = DeviceHardwareEvaluator.recommendedCpuThreads(
             hw?.cpuCores ?: Runtime.getRuntime().availableProcessors()
         )
@@ -302,7 +362,7 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
             profile = hw
         )
 
-        val backendsToTry = if (preferGpu) {
+        val backendsToTry = if (preferGpu && (hw == null || (!hw.isLowMemory && hw.availableRamGb >= 2.0))) {
             listOf(Backend.GPU() to "GPU", Backend.CPU(threadCount = cpuThreads) to "CPU ($cpuThreads threads)")
         } else {
             listOf(Backend.CPU(threadCount = cpuThreads) to "CPU ($cpuThreads threads)")
@@ -326,6 +386,7 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
 
                 engine = created
                 activeModelPath = modelPath
+                activeModelSpec = spec
                 activeMetadata = meta
                 activeMaxContextTokens = maxContext
                 activeCpuThreads = cpuThreads
@@ -338,13 +399,13 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
                     quantization = spec.quantization,
                     backendUsed = label,
                     cpuThreads = cpuThreads,
-                    supportsThinking = meta.supportsThinking,
+                    supportsThinking = effectiveThinkingSupport,
                     thinkingEnabled = false,
                     maxContextTokensConfigured = maxContext,
                     modelInitTimeMs = initMs,
                     deviceAvailableRamBytes = hw?.availableRamBytes ?: 0L,
                     deviceTotalRamBytes = hw?.totalRamBytes ?: 0L,
-                    hardwareWarning = compat.ramWarning,
+                    hardwareWarning = memGuard.ramWarning,
                     lastError = null
                 )
 
@@ -356,8 +417,17 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
                     statusMessage = "Ready ($label) • ${spec.name} (${initMs}ms)",
                     errorMessage = null
                 )
-                safeLogI(TAG, "LiteRT-LM initialized ${spec.name} on $label in ${initMs}ms (maxTokens=$maxContext, thinking=${meta.supportsThinking})")
+                safeLogI(TAG, "LiteRT-LM initialized ${spec.name} on $label in ${initMs}ms (maxTokens=$maxContext, thinking=$effectiveThinkingSupport)")
                 return Result.success(Unit)
+            } catch (oom: OutOfMemoryError) {
+                lastError = IllegalStateException(
+                    "Out of memory while loading ${spec.name} on $label. Close background apps or switch to Qwen3 0.6B (Compact INT4).",
+                    oom
+                )
+                safeLogE(TAG, "OutOfMemoryError loading ${spec.name} on $label", oom)
+                resetActiveConversationLocked()
+                runCatching { initializedEngine?.close() }
+                engine = null
             } catch (e: Throwable) {
                 lastError = e
                 safeLogW(TAG, "LiteRT-LM failed to initialize ${spec.name} on $label: ${e.message}", e)
@@ -369,7 +439,7 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
 
         val errMsg = lastError?.localizedMessage?.takeIf { it.isNotBlank() }
             ?: "Unable to initialize local LLM on this device."
-        recordLoadFailureLocked(spec, "Local model load failed", errMsg, hw, compat.ramWarning)
+        recordLoadFailureLocked(spec, "Local model load failed", errMsg, hw, memGuard.ramWarning)
         return Result.failure(lastError ?: IllegalStateException(errMsg))
     }
 
@@ -484,13 +554,18 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
                 errorMessage = null
             )
 
-            val thinkingCfg = if (activeMetadata.supportsThinking) ThinkingConfig(false, 0) else null
+            val disableThinking = OfflineThinkingPolicy.shouldDisableThinkingByDefault(
+                modelId = spec.id,
+                fileName = spec.fileName,
+                modelReportedThinking = activeMetadata.supportsThinking
+            )
             val startEpochMs = System.currentTimeMillis()
             val startNs = System.nanoTime()
             _debugInfo.value = _debugInfo.value.copy(
                 conversationReused = reuseExisting,
                 conversationId = conversationKey.ifBlank { "active" },
                 maxOutputTokensConfigured = maxOutputTokens,
+                supportsThinking = disableThinking,
                 thinkingEnabled = false,
                 inferenceStartEpochMs = startEpochMs,
                 timeToFirstTokenMs = 0L,
@@ -518,13 +593,17 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
                     var guardReleased = false
                     val attemptReply = StringBuilder()
                     var attemptFirstTokenMs = 0L
+                    var attemptThoughtChannelChars = 0
 
-                    activeConv.sendMessageAsync(
+                    sendMessageSafe(
+                        conv = activeConv,
                         text = cleanPrompt,
-                        maxOutputToken = maxOutputTokens,
-                        thinkingConfig = thinkingCfg
+                        maxOutputTokens = maxOutputTokens,
+                        disableThinking = disableThinking
                     ).collect { chunk ->
-                        val piece = filter.pushChunk(extractTextFromMessage(chunk))
+                        val diag = extractMessageDiagnostics(chunk)
+                        attemptThoughtChannelChars += diag.thoughtChannelChars
+                        val piece = filter.pushChunk(diag.text)
                         if (piece.isNotEmpty()) {
                             if (attemptFirstTokenMs == 0L) {
                                 attemptFirstTokenMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
@@ -574,7 +653,7 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
 
                     if (!guardReleased && isDegenerate) {
                         throw IllegalStateException(
-                            "Offline model returned a generic or empty response instead of answering the prompt. Run Test Model or switch models in Model Manager."
+                            "Offline model returned an empty or generic response (thoughtChars=${filter.skippedThoughtChars + attemptThoughtChannelChars}). Run Test Model or switch models in Model Manager."
                         )
                     }
 
@@ -584,7 +663,7 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
 
                     finalAnswer = candidate
                     firstTokenMs = attemptFirstTokenMs
-                    skippedThoughtChars = filter.skippedThoughtChars
+                    skippedThoughtChars = filter.skippedThoughtChars + attemptThoughtChannelChars
                     break
                 }
 
@@ -623,6 +702,12 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
                     statusMessage = "Ready (${_state.value.backendLabel}) • ${spec.name}"
                 )
                 throw e
+            } catch (oom: OutOfMemoryError) {
+                safeLogE(TAG, "OutOfMemoryError during LiteRT-LM generation", oom)
+                releaseInternalLocked()
+                val errMsg = "Out of memory during offline generation for ${spec.name}. Close background apps or switch to Qwen3 0.6B (Compact INT4)."
+                recordLoadFailureLocked(spec, "Out of memory", errMsg)
+                throw IllegalStateException(errMsg, oom)
             } catch (e: Exception) {
                 safeLogE(TAG, "LiteRT-LM generation error", e)
                 val errMsg = e.localizedMessage ?: "Offline generation failed"
@@ -638,6 +723,98 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
             }
         }
     }.flowOn(engineDispatcher)
+
+    private fun createConversationSafe(
+        loadedEngine: Engine,
+        systemInstruction: String?,
+        initialMessages: List<Message>,
+        topK: Int,
+        topP: Double,
+        temperature: Double,
+        maxOutputTokens: Int,
+        disableThinking: Boolean,
+        enableSpeculativeDecoding: Boolean
+    ): Conversation {
+        val sysContents = systemInstruction?.takeIf { it.isNotBlank() }?.let { Contents.of(it) }
+        val sampler = SamplerConfig(topK = topK, topP = topP, temperature = temperature)
+        if (disableThinking) {
+            val withThinkingOff = runCatching {
+                loadedEngine.createConversation(
+                    ConversationConfig(
+                        systemInstruction = sysContents,
+                        initialMessages = initialMessages,
+                        samplerConfig = sampler,
+                        extraContext = mapOf("enable_thinking" to false),
+                        maxOutputToken = maxOutputTokens,
+                        thinkingConfig = ThinkingConfig(false, 0),
+                        enableSpeculativeDecoding = if (enableSpeculativeDecoding) true else null
+                    )
+                )
+            }
+            if (withThinkingOff.isSuccess) return withThinkingOff.getOrThrow()
+            safeLogW(TAG, "createConversation with enable_thinking=false rejected; retrying with ThinkingConfig only.", withThinkingOff.exceptionOrNull())
+
+            val thinkingOnly = runCatching {
+                loadedEngine.createConversation(
+                    ConversationConfig(
+                        systemInstruction = sysContents,
+                        initialMessages = initialMessages,
+                        samplerConfig = sampler,
+                        maxOutputToken = maxOutputTokens,
+                        thinkingConfig = ThinkingConfig(false, 0),
+                        enableSpeculativeDecoding = if (enableSpeculativeDecoding) true else null
+                    )
+                )
+            }
+            if (thinkingOnly.isSuccess) return thinkingOnly.getOrThrow()
+            safeLogW(TAG, "createConversation with ThinkingConfig rejected; retrying without thinking overrides.", thinkingOnly.exceptionOrNull())
+        }
+        return loadedEngine.createConversation(
+            ConversationConfig(
+                systemInstruction = sysContents,
+                initialMessages = initialMessages,
+                samplerConfig = sampler,
+                maxOutputToken = maxOutputTokens,
+                enableSpeculativeDecoding = if (enableSpeculativeDecoding) true else null
+            )
+        )
+    }
+
+    private fun sendMessageSafe(
+        conv: Conversation,
+        text: String,
+        maxOutputTokens: Int,
+        disableThinking: Boolean
+    ): Flow<Message> {
+        return if (disableThinking) {
+            runCatching {
+                conv.sendMessageAsync(
+                    text = text,
+                    extraContext = mapOf("enable_thinking" to false),
+                    maxOutputToken = maxOutputTokens,
+                    thinkingConfig = ThinkingConfig(false, 0)
+                )
+            }.getOrElse {
+                runCatching {
+                    conv.sendMessageAsync(
+                        text = text,
+                        maxOutputToken = maxOutputTokens,
+                        thinkingConfig = ThinkingConfig(false, 0)
+                    )
+                }.getOrElse {
+                    conv.sendMessageAsync(
+                        text = text,
+                        maxOutputToken = maxOutputTokens
+                    )
+                }
+            }
+        } else {
+            conv.sendMessageAsync(
+                text = text,
+                maxOutputToken = maxOutputTokens
+            )
+        }
+    }
 
     private fun createConversationLocked(
         loadedEngine: Engine,
@@ -655,17 +832,22 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
         val topK = params?.topK?.takeIf { it in 1..40 } ?: 24
         val topP = params?.topP?.toDouble()?.takeIf { it in 0.1..1.0 } ?: 0.90
         val temp = temperatureOverride ?: (params?.temperature?.toDouble()?.takeIf { it in 0.05..1.2 } ?: 0.65)
-        val thinkingCfg = if (activeMetadata.supportsThinking) ThinkingConfig(false, 0) else null
+        val disableThinking = OfflineThinkingPolicy.shouldDisableThinkingByDefault(
+            modelId = activeModelSpec?.id.orEmpty(),
+            fileName = activeModelSpec?.fileName ?: activeModelPath.orEmpty(),
+            modelReportedThinking = activeMetadata.supportsThinking
+        )
 
-        val created = loadedEngine.createConversation(
-            ConversationConfig(
-                systemInstruction = Contents.of(systemInstruction),
-                initialMessages = initialMessages,
-                samplerConfig = SamplerConfig(topK = topK, topP = topP, temperature = temp),
-                maxOutputToken = maxOutputTokens,
-                thinkingConfig = thinkingCfg,
-                enableSpeculativeDecoding = if (activeMetadata.supportsSpeculativeDecoding) true else null
-            )
+        val created = createConversationSafe(
+            loadedEngine = loadedEngine,
+            systemInstruction = systemInstruction,
+            initialMessages = initialMessages,
+            topK = topK,
+            topP = topP,
+            temperature = temp,
+            maxOutputTokens = maxOutputTokens,
+            disableThinking = disableThinking,
+            enableSpeculativeDecoding = activeMetadata.supportsSpeculativeDecoding
         )
         conversation = created
         activeSystemInstruction = systemInstruction
@@ -754,6 +936,7 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
         runCatching { engine?.close() }
         engine = null
         activeModelPath = null
+        activeModelSpec = null
         activeMetadata = InspectedModelMetadata()
         activeModelInitTimeMs = 0L
         _state.value = LocalEngineState(
@@ -790,10 +973,18 @@ class LiteRtLmEngine(context: Context) : LocalInferenceClient {
             }.getOrDefault(InspectedModelMetadata())
         }
 
-        internal fun extractTextFromMessage(message: Message): String {
-            return message.contents.contents
+        internal fun extractMessageDiagnostics(message: Message): ExtractedMessageDiagnostics {
+            val textParts = message.contents.contents
                 .filterIsInstance<Content.Text>()
-                .joinToString("") { it.text }
+                .map { it.text }
+            return OfflineThinkingPolicy.extractMessageDiagnostics(
+                textParts = textParts,
+                channels = message.channels
+            )
+        }
+
+        internal fun extractTextFromMessage(message: Message): String {
+            return extractMessageDiagnostics(message).text
         }
 
         fun buildOfflineSystemInstruction(

@@ -186,7 +186,10 @@ private fun MyAiAppRoot(
                 onLlmReadyHook = { spec, file ->
                     val latestPreferGpu = runCatching { prefsRepo.preferencesFlow.first().preferGpuForLocalLlm }
                         .getOrDefault(initialPrefs.preferGpuForLocalLlm)
-                    localEngine.testModel(spec, file.absolutePath, latestPreferGpu).getOrThrow()
+                    val verifiedSummary = localEngine.testModel(spec, file.absolutePath, latestPreferGpu).getOrThrow()
+                    require(verifiedSummary.isNotBlank()) {
+                        "Model initialized but returned empty inference output."
+                    }
                 }
             )
             val schedulerEngine = TaskSchedulerEngine(appContext, localDb)

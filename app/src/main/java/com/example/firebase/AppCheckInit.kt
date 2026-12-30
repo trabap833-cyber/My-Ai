@@ -9,6 +9,8 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import kotlinx.coroutines.tasks.await
+import java.util.UUID
 
 private const val TAG = "AppCheckInit"
 
@@ -32,6 +34,18 @@ object AppCheckStatus {
     var hasLaunchDebugToken: Boolean = false
         private set
 
+    /**
+     * Active App Check debug secret for Firebase Console registration.
+     * STRICTLY null in release builds (`!BuildConfig.DEBUG`).
+     */
+    @Volatile
+    var activeDebugToken: String? = null
+        private set
+
+    @Volatile
+    var requiresRestartForNewToken: Boolean = false
+        private set
+
     @Volatile
     var lastInitError: String? = null
         private set
@@ -44,12 +58,31 @@ object AppCheckStatus {
     var runtimeFailureDetail: String? = null
         private set
 
-    internal fun recordSuccess(provider: String, hasDebugToken: Boolean) {
+    private var installedProviderKey: String? = null
+
+    internal fun recordSuccess(
+        provider: String,
+        hasDebugToken: Boolean,
+        debugToken: String? = null,
+        providerKey: String? = null,
+        restartNeeded: Boolean = false
+    ) {
         isInitialized = true
         providerName = provider
         hasLaunchDebugToken = hasDebugToken
+        activeDebugToken = if (BuildConfig.DEBUG) debugToken else null
+        requiresRestartForNewToken = if (BuildConfig.DEBUG) restartNeeded else false
         lastInitError = null
+        if (providerKey != null) {
+            installedProviderKey = providerKey
+        }
     }
+
+    internal fun markProviderInstalled(key: String) {
+        installedProviderKey = key
+    }
+
+    internal fun currentInstalledProviderKey(): String? = installedProviderKey
 
     internal fun recordError(errorMessage: String) {
         lastInitError = errorMessage
@@ -66,23 +99,115 @@ object AppCheckStatus {
     }
 }
 
+private fun debugStorePrefs(context: Context): android.content.SharedPreferences? {
+    if (!BuildConfig.DEBUG) return null
+    val appCtx = context.applicationContext
+    return runCatching {
+        if (FirebaseApp.getApps(appCtx).isEmpty()) {
+            FirebaseApp.initializeApp(appCtx)
+        }
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        appCtx.getSharedPreferences("$DEBUG_STORE_PREFIX$persistenceKey", Context.MODE_PRIVATE)
+    }.getOrNull()
+}
+
 fun getSavedAppCheckDebugToken(context: Context): String? {
+    if (!BuildConfig.DEBUG) return null
     val prefs = context.applicationContext.getSharedPreferences(DEV_PREFS_NAME, Context.MODE_PRIVATE)
     return prefs.getString(CUSTOM_DEBUG_TOKEN_KEY, null)?.trim()?.takeIf { it.isNotEmpty() }
 }
 
+/**
+ * Returns the active Firebase App Check debug token stored for this debug build, checking:
+ * 1) In-memory status, 2) custom token saved in dev prefs, 3) Firebase's debug store prefs.
+ * Always returns null in release builds.
+ */
+fun getActiveAppCheckDebugToken(context: Context): String? {
+    if (!BuildConfig.DEBUG) return null
+    AppCheckStatus.activeDebugToken?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    getSavedAppCheckDebugToken(context)?.let { return it }
+    return debugStorePrefs(context)
+        ?.getString(DEBUG_SECRET_KEY, null)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+}
+
 @SuppressLint("ApplySharedPref")
-fun saveCustomAppCheckDebugToken(context: Context, token: String) {
+private fun writeDebugSecretToFirebaseStore(context: Context, token: String): Boolean {
+    if (!BuildConfig.DEBUG) return false
+    val prefs = debugStorePrefs(context) ?: return false
+    return prefs.edit().putString(DEBUG_SECRET_KEY, token).commit()
+}
+
+@SuppressLint("ApplySharedPref")
+private fun ensureDebugTokenPersisted(context: Context, preferredToken: String?): String {
+    val cleanPreferred = preferredToken?.trim()?.takeIf { it.isNotEmpty() }
+    val existingStoreToken = debugStorePrefs(context)
+        ?.getString(DEBUG_SECRET_KEY, null)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+
+    val resolved = cleanPreferred ?: existingStoreToken ?: UUID.randomUUID().toString()
+    if (resolved != existingStoreToken) {
+        val committed = writeDebugSecretToFirebaseStore(context, resolved)
+        Log.d(TAG, "App Check debug secret persisted to store (committed=$committed).")
+    }
+    return resolved
+}
+
+@SuppressLint("ApplySharedPref")
+fun saveCustomAppCheckDebugToken(context: Context, token: String): String? {
+    if (!BuildConfig.DEBUG) return null
     val appCtx = context.applicationContext
     val clean = token.trim()
     val devPrefs = appCtx.getSharedPreferences(DEV_PREFS_NAME, Context.MODE_PRIVATE)
     if (clean.isEmpty()) {
         devPrefs.edit().remove(CUSTOM_DEBUG_TOKEN_KEY).commit()
+        val fallback = debugStorePrefs(appCtx)
+            ?.getString(DEBUG_SECRET_KEY, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: UUID.randomUUID().toString()
+        writeDebugSecretToFirebaseStore(appCtx, fallback)
     } else {
         devPrefs.edit().putString(CUSTOM_DEBUG_TOKEN_KEY, clean).commit()
+        writeDebugSecretToFirebaseStore(appCtx, clean)
     }
     AppCheckStatus.clearRuntimeFailure()
+    val alreadyInstalled = AppCheckStatus.currentInstalledProviderKey() == "debug"
     configureAppCheck(appCtx, null)
+    if (alreadyInstalled) {
+        AppCheckStatus.recordSuccess(
+            provider = "DebugAppCheckProviderFactory (Token Updated — Restart App)",
+            hasDebugToken = true,
+            debugToken = getActiveAppCheckDebugToken(appCtx),
+            providerKey = "debug",
+            restartNeeded = true
+        )
+    }
+    return getActiveAppCheckDebugToken(appCtx)
+}
+
+@SuppressLint("ApplySharedPref")
+fun regenerateAppCheckDebugToken(context: Context): String? {
+    if (!BuildConfig.DEBUG) return null
+    val freshToken = UUID.randomUUID().toString()
+    return saveCustomAppCheckDebugToken(context, freshToken)
+}
+
+suspend fun requestFreshAppCheckToken(forceRefresh: Boolean = true): Result<String> {
+    return runCatching {
+        val tokenResult = FirebaseAppCheck.getInstance().getAppCheckToken(forceRefresh).await()
+        val token = tokenResult.token
+        if (token.isBlank()) {
+            throw IllegalStateException("Firebase App Check returned an empty token.")
+        }
+        AppCheckStatus.clearRuntimeFailure()
+        token
+    }.onFailure { err ->
+        val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: err::class.java.simpleName
+        AppCheckStatus.recordRuntimeAttestationFailure(msg)
+    }
 }
 
 fun configureAppCheck(context: Context, intent: Intent?) {
@@ -93,39 +218,34 @@ fun configureAppCheck(context: Context, intent: Intent?) {
 
         if (BuildConfig.DEBUG) {
             val intentDebugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)?.trim()?.takeIf { it.isNotEmpty() }
-            val debugToken = intentDebugToken ?: getSavedAppCheckDebugToken(context)
-
-            if (!debugToken.isNullOrEmpty()) {
-                val persistenceKey = FirebaseApp.getInstance().persistenceKey
-                val prefs = context.getSharedPreferences(
-                    "$DEBUG_STORE_PREFIX$persistenceKey",
-                    Context.MODE_PRIVATE
-                )
-                // Synchronous commit() is required before installing DebugAppCheckProviderFactory
-                @SuppressLint("ApplySharedPref")
-                val committed = prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
-                    .commit()
-                Log.d(TAG, "App Check debug secret configured successfully (committed=$committed).")
-            } else {
-                Log.d(TAG, "No debug token found in Intent extra or dev prefs; using persisted DebugAppCheckProviderFactory token.")
-            }
+            val savedCustomToken = getSavedAppCheckDebugToken(context)
+            val resolvedDebugToken = ensureDebugTokenPersisted(
+                context = context,
+                preferredToken = intentDebugToken ?: savedCustomToken
+            )
 
             val appCheck = FirebaseAppCheck.getInstance()
             appCheck.setTokenAutoRefreshEnabled(true)
-            appCheck.installAppCheckProviderFactory(
-                DebugAppCheckProviderFactory.getInstance()
-            )
+            val wasAlreadyDebug = AppCheckStatus.currentInstalledProviderKey() == "debug"
+            val factoryResult = runCatching {
+                appCheck.installAppCheckProviderFactory(
+                    DebugAppCheckProviderFactory.getInstance()
+                )
+            }
+            if (factoryResult.isFailure && !wasAlreadyDebug) {
+                throw factoryResult.exceptionOrNull()!!
+            }
+            AppCheckStatus.markProviderInstalled("debug")
             AppCheckStatus.recordSuccess(
-                provider = if (!debugToken.isNullOrEmpty()) {
-                    "DebugAppCheckProviderFactory (Token Configured)"
-                } else {
-                    "DebugAppCheckProviderFactory (Auto/Offline Fallback Ready)"
-                },
-                hasDebugToken = !debugToken.isNullOrEmpty()
+                provider = "DebugAppCheckProviderFactory (Debug Token Ready)",
+                hasDebugToken = resolvedDebugToken.isNotBlank(),
+                debugToken = resolvedDebugToken,
+                providerKey = "debug",
+                restartNeeded = wasAlreadyDebug && !intentDebugToken.isNullOrBlank()
             )
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
         } else {
+            // Production builds ALWAYS enforce reCAPTCHA Enterprise attestation — never bypass App Check.
             val resId = context.resources.getIdentifier(
                 RECAPTCHA_SITE_KEY_RES,
                 "string",
@@ -141,17 +261,20 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     )
                     AppCheckStatus.recordSuccess(
                         provider = "RecaptchaAppCheckProviderFactory",
-                        hasDebugToken = false
+                        hasDebugToken = false,
+                        debugToken = null,
+                        providerKey = "recaptcha",
+                        restartNeeded = false
                     )
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
-                    val msg = "recaptcha_site_key resource string is blank; offline fallback enabled."
+                    val msg = "recaptcha_site_key resource string is blank; App Check attestation cannot initialize."
                     AppCheckStatus.recordError(msg)
                     AppCheckStatus.recordRuntimeAttestationFailure(msg)
                     Log.w(TAG, msg)
                 }
             } else {
-                val msg = "recaptcha_site_key string resource not found; offline fallback enabled."
+                val msg = "recaptcha_site_key string resource not found; App Check attestation cannot initialize."
                 AppCheckStatus.recordError(msg)
                 AppCheckStatus.recordRuntimeAttestationFailure(msg)
                 Log.w(TAG, msg)
@@ -161,6 +284,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
         AppCheckStatus.recordError(msg)
         AppCheckStatus.recordRuntimeAttestationFailure(msg)
-        Log.w(TAG, "Firebase App Check unavailable; offline fallback enabled: $msg", e)
+        Log.w(TAG, "Firebase App Check unavailable: $msg", e)
     }
 }
+

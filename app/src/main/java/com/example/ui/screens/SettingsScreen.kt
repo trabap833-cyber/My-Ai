@@ -80,15 +80,21 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import androidx.core.net.toUri
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import coil.compose.AsyncImage
 import com.example.BuildConfig
@@ -104,7 +110,9 @@ import com.example.data.AiModelOption
 import com.example.data.LanguageOption
 import com.example.data.LocalAppPreferences
 import com.example.firebase.AppCheckStatus
+import com.example.firebase.getActiveAppCheckDebugToken
 import com.example.firebase.getSavedAppCheckDebugToken
+import com.example.firebase.regenerateAppCheckDebugToken
 import com.example.firebase.saveCustomAppCheckDebugToken
 import com.example.media.AttachmentProcessor
 import com.example.share.ApkShareHelper
@@ -374,8 +382,15 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     // Firebase AI Logic Connection Status & Test
+                    var activeDebugToken by remember(context, AppCheckStatus.activeDebugToken) {
+                        mutableStateOf(
+                            if (BuildConfig.DEBUG) getActiveAppCheckDebugToken(context).orEmpty() else ""
+                        )
+                    }
                     var debugTokenInput by remember(context) {
-                        mutableStateOf(getSavedAppCheckDebugToken(context).orEmpty())
+                        mutableStateOf(
+                            if (BuildConfig.DEBUG) getSavedAppCheckDebugToken(context).orEmpty() else ""
+                        )
                     }
                     var debugTokenSavedNotice by remember { mutableStateOf<String?>(null) }
                     val appCheckHealthy = AppCheckStatus.isInitialized &&
@@ -399,10 +414,10 @@ fun SettingsScreen(
                                 Text(
                                     text = when {
                                         AppCheckStatus.isRuntimeAttestationDegraded ->
-                                            "App Check Fallback Active (Auto Offline Mode)"
+                                            "App Check Rejection (HTTP 403 — Action Needed)"
                                         AppCheckStatus.isInitialized ->
                                             "Firebase AI Logic • ${AppCheckStatus.providerName}"
-                                        else -> "Firebase AI Logic (Offline Fallback Ready)"
+                                        else -> "Firebase AI Logic (Initializing)"
                                     },
                                     style = MaterialTheme.typography.labelLarge
                                 )
@@ -410,18 +425,108 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = when {
-                                    AppCheckStatus.isRuntimeAttestationDegraded ->
-                                        "Cloud attestation rejected/unavailable (${AppCheckStatus.runtimeFailureDetail ?: "dev token"}). MY AI automatically falls back to Offline Mode instead of showing an error."
+                                    BuildConfig.DEBUG && AppCheckStatus.isRuntimeAttestationDegraded ->
+                                        "Cloud attestation rejected (${AppCheckStatus.runtimeFailureDetail ?: "unregistered debug token"}). Register the debug token below in Firebase Console to enable online Gemini. Auto mode uses a verified offline model only if installed."
                                     BuildConfig.DEBUG ->
-                                        "Debug mode uses DebugAppCheckProviderFactory with automatic Offline Mode fallback if token is unregistered."
+                                        "Debug build uses DebugAppCheckProviderFactory. Register the token below in Firebase Console so online Gemini requests succeed."
+                                    AppCheckStatus.isRuntimeAttestationDegraded ->
+                                        "Production App Check attestation failed (${AppCheckStatus.runtimeFailureDetail ?: "reCAPTCHA verification unavailable"}). Verify network connectivity and app integrity."
                                     else ->
-                                        "Secured with Firebase App Check attestation & automatic Offline Mode fallback."
+                                        "Secured with Firebase App Check (reCAPTCHA Enterprise). Production attestation is always enforced."
                                 },
                                 style = MaterialTheme.typography.bodySmall.copy(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             )
                             if (BuildConfig.DEBUG) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(
+                                            1.dp,
+                                            MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(
+                                            text = "Active Debug Token (Debug Builds Only)",
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = NeonCyan
+                                            )
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        SelectionContainer {
+                                            Text(
+                                                text = activeDebugToken.ifBlank {
+                                                    "Not generated yet — tap New Token below."
+                                                },
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = FontFamily.Monospace
+                                                ),
+                                                modifier = Modifier.testTag("settings_active_appcheck_debug_token_text")
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            text = "1. Firebase Console → App Check → Apps\n" +
+                                                "2. Select MY AI Android (${context.packageName})\n" +
+                                                "3. Manage debug tokens → Add debug token → Paste & Save\n" +
+                                                "4. Tap Test Gemini Connection below",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    if (activeDebugToken.isNotBlank()) {
+                                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                        clipboard?.setPrimaryClip(
+                                                            ClipData.newPlainText("Firebase App Check Debug Token", activeDebugToken)
+                                                        )
+                                                        debugTokenSavedNotice = "Debug token copied to clipboard."
+                                                    }
+                                                },
+                                                enabled = activeDebugToken.isNotBlank(),
+                                                modifier = Modifier.testTag("settings_copy_appcheck_token_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.ContentCopy,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("Copy Token")
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val next = regenerateAppCheckDebugToken(context).orEmpty()
+                                                    activeDebugToken = next
+                                                    debugTokenInput = next
+                                                    debugTokenSavedNotice = "New debug token generated. Register it in Firebase Console, then restart MY AI."
+                                                },
+                                                modifier = Modifier.testTag("settings_regenerate_appcheck_token_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Refresh,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("New Token")
+                                            }
+                                        }
+                                    }
+                                }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 OutlinedTextField(
                                     value = debugTokenInput,
@@ -429,7 +534,7 @@ fun SettingsScreen(
                                         debugTokenInput = it
                                         debugTokenSavedNotice = null
                                     },
-                                    label = { Text("App Check Debug Token (Dev Only, optional)") },
+                                    label = { Text("Override with Custom Debug Token (optional)") },
                                     singleLine = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -442,23 +547,27 @@ fun SettingsScreen(
                                 ) {
                                     OutlinedButton(
                                         onClick = {
-                                            saveCustomAppCheckDebugToken(context, debugTokenInput)
+                                            val resolved = saveCustomAppCheckDebugToken(context, debugTokenInput).orEmpty()
+                                            activeDebugToken = resolved
                                             debugTokenSavedNotice = if (debugTokenInput.isBlank()) {
-                                                "Cleared custom debug token (using default / offline fallback)."
+                                                "Cleared custom override; active token preserved."
+                                            } else if (AppCheckStatus.requiresRestartForNewToken) {
+                                                "Token saved. Restart MY AI so App Check reloads it."
                                             } else {
-                                                "Debug token saved & App Check reconfigured."
+                                                "Debug token saved & App Check configured."
                                             }
                                         },
                                         modifier = Modifier.testTag("settings_save_appcheck_token_button")
                                     ) {
                                         Text("Apply Debug Token")
                                     }
-                                    if (debugTokenSavedNotice != null) {
-                                        Text(
-                                            text = debugTokenSavedNotice!!,
-                                            style = MaterialTheme.typography.labelSmall.copy(color = EmeraldSuccess)
-                                        )
-                                    }
+                                }
+                                if (debugTokenSavedNotice != null) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = debugTokenSavedNotice!!,
+                                        style = MaterialTheme.typography.labelSmall.copy(color = EmeraldSuccess)
+                                    )
                                 }
                             }
                             if (connectionTestStatus != null) {

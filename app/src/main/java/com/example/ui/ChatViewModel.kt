@@ -42,9 +42,11 @@ import com.example.automation.TaskScheduleParser
 import com.example.automation.TaskSchedulerEngine
 import com.example.ai.safeLogE
 import com.example.ai.safeLogW
+import com.example.BuildConfig
 import com.example.connectivity.ConnectivityObserver
 import com.example.connectivity.ConnectivityStatus
 import com.example.firebase.AppCheckStatus
+import com.example.firebase.requestFreshAppCheckToken
 import com.example.data.AiEngineMode
 import com.example.data.AiModelOption
 import com.example.data.AttachmentKind
@@ -803,13 +805,21 @@ class ChatViewModel(
                 val isAppCheck = GeminiAiService.isAppCheckError(e)
                 val isConnectivity = GeminiAiService.isConnectivityError(e)
                 if (isAppCheck && accumulated.isEmpty()) {
-                    isAppCheckFallback = true
                     AppCheckStatus.recordRuntimeAttestationFailure(
                         e.localizedMessage ?: "App Check token invalid"
                     )
-                    safeLogW(TAG, "App Check rejected request; falling back silently to Offline Mode.", e)
+                    if (mode == AiEngineMode.ONLINE_ONLY) {
+                        val guidance = if (BuildConfig.DEBUG) {
+                            "Firebase App Check rejected online Gemini (HTTP 403). Open Settings → Online Gemini Engine, copy the Debug Token, register it in Firebase Console → App Check → Manage debug tokens, and retry."
+                        } else {
+                            "Firebase App Check rejected online Gemini (HTTP 403). Ensure this release build passes reCAPTCHA Enterprise attestation and has network access."
+                        }
+                        throw IllegalStateException(guidance, e)
+                    }
+                    isAppCheckFallback = true
+                    safeLogW(TAG, "App Check rejected request in AUTO mode; checking verified Offline Mode fallback.", e)
                     if (!hasImageAttachment) {
-                        _snackbarMessage.value = "App Check unavailable — switched smoothly to Offline Mode"
+                        _snackbarMessage.value = "App Check unavailable — checking Offline Mode fallback"
                     }
                 } else {
                     val offlinePair = resolveOfflineModelSpecAndPath(prefs)
@@ -2030,6 +2040,16 @@ class ChatViewModel(
     }
 
     fun downloadLlmModel(spec: LocalLlmModelSpec) {
+        val hw = _hardwareProfile.value
+        val compat = DeviceHardwareEvaluator.evaluateModelCompatibility(spec, hw, spec.expectedSizeBytes)
+        if (!compat.isCompatible) {
+            _snackbarMessage.value = compat.blockingReason
+                ?: "${spec.name} is incompatible with this device hardware."
+            return
+        }
+        if (compat.ramWarning != null && spec.id != "qwen3-0.6b-int4") {
+            _snackbarMessage.value = "Memory caution: ${compat.ramWarning}"
+        }
         modelDownloadManager?.downloadLlmModel(spec)
     }
 
@@ -2168,11 +2188,17 @@ class ChatViewModel(
                 ?: "Model ${info.spec.name} has not passed Test Model verification yet."
             return
         }
-        val ramWarn = DeviceHardwareEvaluator.evaluateModelCompatibility(
+        val memGuard = DeviceHardwareEvaluator.evaluateLoadMemoryGuard(
             info.spec,
             _hardwareProfile.value,
             info.sizeBytes
-        ).ramWarning
+        )
+        if (!memGuard.isCompatible) {
+            _snackbarMessage.value = memGuard.blockingReason
+                ?: "Insufficient free RAM to load ${info.spec.name} safely."
+            return
+        }
+        val ramWarn = memGuard.ramWarning
         viewModelScope.launch {
             client.loadModel(info.spec, info.file.absolutePath, localPrefs.value.preferGpuForLocalLlm)
                 .onSuccess {
@@ -2322,7 +2348,7 @@ class ChatViewModel(
         if (_isTestingConnection.value) return
         viewModelScope.launch {
             _isTestingConnection.value = true
-            _connectionTestStatus.value = "Testing Gemini AI connection…"
+            _connectionTestStatus.value = "Testing App Check & Gemini AI connection…"
             val result = geminiAiService.testConnection()
             _isTestingConnection.value = false
             _connectionTestStatus.value = result.fold(
@@ -2332,10 +2358,14 @@ class ChatViewModel(
                 },
                 onFailure = { err ->
                     if (GeminiAiService.isAppCheckError(err)) {
-                        AppCheckStatus.recordRuntimeAttestationFailure(
-                            err.localizedMessage ?: "App Check token invalid"
-                        )
-                        "App Check unavailable — automatic Offline Mode fallback is active."
+                        val tokenProbeErr = requestFreshAppCheckToken(forceRefresh = true).exceptionOrNull()
+                        val detail = tokenProbeErr?.localizedMessage ?: err.localizedMessage ?: "HTTP 403 App Check rejection"
+                        AppCheckStatus.recordRuntimeAttestationFailure(detail)
+                        if (BuildConfig.DEBUG) {
+                            "App Check rejected (HTTP 403): register the Active Debug Token shown above in Firebase Console → App Check → Manage debug tokens, then retry."
+                        } else {
+                            "App Check rejected (HTTP 403): verify production reCAPTCHA Enterprise attestation and internet connection."
+                        }
                     } else {
                         "Connection failed: ${GeminiAiService.formatErrorMessage(err)}"
                     }

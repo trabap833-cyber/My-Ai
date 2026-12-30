@@ -126,6 +126,67 @@ object DeviceHardwareEvaluator {
         )
     }
 
+    /**
+     * Conservative minimum *free* RAM floor before calling LiteRT-LM `Engine.initialize()`
+     * to prevent native C++ OOM / SIGKILL crashes on memory-constrained Android devices.
+     */
+    fun minSafeFreeRamGbToLoad(
+        spec: LocalLlmModelSpec,
+        fileSizeBytes: Long = spec.expectedSizeBytes
+    ): Double {
+        val effectiveBytes = if (fileSizeBytes > 0L) fileSizeBytes else spec.expectedSizeBytes
+        val modelGb = effectiveBytes / (1024.0 * 1024.0 * 1024.0)
+        return when {
+            modelGb <= 0.40 -> 0.85 // Qwen3 0.6B INT4 (~328 MB file)
+            modelGb <= 0.80 -> 1.25 // Qwen3 0.6B INT8 (~585 MB file)
+            else -> (modelGb + 0.90).coerceAtLeast(2.20) // Gemma 4 E2B (~2.4 GB file)
+        }
+    }
+
+    fun evaluateLoadMemoryGuard(
+        spec: LocalLlmModelSpec,
+        profile: DeviceHardwareProfile?,
+        fileSizeBytes: Long = spec.expectedSizeBytes
+    ): ModelCompatibilityResult {
+        val base = evaluateModelCompatibility(spec, profile, fileSizeBytes)
+        if (!base.isCompatible || profile == null) return base
+
+        val minFreeGb = minSafeFreeRamGbToLoad(spec, fileSizeBytes)
+        val freeGb = profile.availableRamGb
+        if (profile.isLowMemory && freeGb > 0.0 && freeGb < minFreeGb + 0.25) {
+            return ModelCompatibilityResult(
+                isCompatible = false,
+                blockingReason = "Not enough free RAM right now (${"%.2f".format(freeGb)} GB free, Android Low Memory state). Close background apps before loading ${spec.name} (~${"%.2f".format(minFreeGb)} GB free needed)."
+            )
+        }
+        if (freeGb > 0.0 && freeGb < minFreeGb) {
+            return ModelCompatibilityResult(
+                isCompatible = false,
+                blockingReason = "Not enough free RAM to safely load ${spec.name}: ${"%.2f".format(freeGb)} GB free, need at least ~${"%.2f".format(minFreeGb)} GB free. Close background apps or use Qwen3 0.6B (Compact INT4)."
+            )
+        }
+        return base
+    }
+
+    fun selectRecommendedModelId(
+        totalRamGb: Double,
+        availableRamGb: Double,
+        isLowMemory: Boolean,
+        availableStorageBytes: Long
+    ): String {
+        return when {
+            !isLowMemory &&
+                totalRamGb >= 6.0 &&
+                availableRamGb >= 3.2 &&
+                availableStorageBytes >= 3_500_000_000L -> "gemma-4-e2b-it"
+            !isLowMemory &&
+                totalRamGb >= 4.0 &&
+                availableRamGb >= 1.9 &&
+                availableStorageBytes >= 900_000_000L -> "qwen3-0.6b-int8"
+            else -> "qwen3-0.6b-int4"
+        }
+    }
+
     fun evaluate(context: Context): DeviceHardwareProfile {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
@@ -145,15 +206,17 @@ object DeviceHardwareEvaluator {
             it.equals("arm64-v8a", ignoreCase = true) || it.equals("x86_64", ignoreCase = true)
         }
         val totalRamGb = totalRam / (1024.0 * 1024.0 * 1024.0)
+        val availableRamGb = availRam / (1024.0 * 1024.0 * 1024.0)
 
-        val recommendedId = when {
-            totalRamGb >= 6.0 && availStorage >= 3_500_000_000L -> "gemma-4-e2b-it"
-            totalRamGb >= 4.0 && availStorage >= 900_000_000L -> "qwen3-0.6b-int8"
-            else -> "qwen3-0.6b-int4"
-        }
+        val recommendedId = selectRecommendedModelId(
+            totalRamGb = totalRamGb,
+            availableRamGb = availableRamGb,
+            isLowMemory = isLowMem,
+            availableStorageBytes = availStorage
+        )
 
         val summary = buildString {
-            append("${"%.1f".format(totalRamGb)} GB RAM (${"%.1f".format(availRam / (1024.0 * 1024.0 * 1024.0))} GB free)")
+            append("${"%.1f".format(totalRamGb)} GB RAM (${"%.1f".format(availableRamGb)} GB free)")
             append(" • $cores CPU cores")
             if (abis.isNotEmpty()) {
                 append(" • ${abis.first()}")
@@ -164,10 +227,12 @@ object DeviceHardwareEvaluator {
                 append(" • x86_64 emulator/CPU runtime detected.")
             } else if (totalRamGb < 3.0) {
                 append(" • Low-RAM device (<3 GB): offline LLMs may be blocked to prevent OOM crashes.")
-            } else if (totalRamGb >= 6.0) {
+            } else if (recommendedId == "gemma-4-e2b-it") {
                 append(" • Ready for Gemma 4 E2B or Qwen3 0.6B.")
+            } else if (recommendedId == "qwen3-0.6b-int8") {
+                append(" • Recommended: Qwen3 0.6B (INT8 or INT4).")
             } else {
-                append(" • Recommended: Qwen3 0.6B (INT4 or INT8).")
+                append(" • Recommended: Qwen3 0.6B INT4 (low free RAM safeguard).")
             }
         }
 
@@ -180,9 +245,10 @@ object DeviceHardwareEvaluator {
             supportedAbis = abis,
             supportsArm64 = supportsArm64,
             supportsLiteRtNativeAbi = supportsLiteRtNativeAbi,
-            supportsOpenClGpuHint = supportsArm64 && totalRamGb >= 4.0,
+            supportsOpenClGpuHint = supportsArm64 && totalRamGb >= 4.0 && !isLowMem && availableRamGb >= 2.0,
             recommendedLlmModelId = recommendedId,
             compatibilitySummary = summary
         )
     }
 }
+
